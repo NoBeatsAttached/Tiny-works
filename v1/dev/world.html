@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tiny Works: world harness</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #FFF6E9; font: 13px system-ui, sans-serif; color: #3B3346; }
+  body { display: flex; flex-direction: column; }
+  #stage { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+  #bar { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; background: #fff; align-items: center; }
+  #bar button { border: 0; border-radius: 8px; padding: 6px 9px; background: #F1E8E2; color: inherit; font: inherit; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="world"></canvas></div>
+<div id="bar"></div>
+<script src="../js/data.js"></script>
+<script src="../js/world.js"></script>
+<script>
+// A small fake engine: just enough state and events for the world. ?mode=new|mid|all|boost|starved&bar=0
+(function () {
+  function fakeEngine() {
+    const fns = {}, S = TW.DATA.stations, ids = S.map(s => s.id);
+    const state = { coins: 0, runEarned: 0, totalEarned: 0, stars: 0, incomePerSec: 0, stations: {}, boost: { active: false, timeLeft: 0, cooldownLeft: 0 }, order: null, settings: { sound: true, music: true, reducedMotion: false } };
+    const emit = (n, p) => (fns[n] || []).slice().forEach(f => f(p || {}));
+    const blank = () => S.forEach((s, i) => { state.stations[s.id] = { level: i ? 0 : 1, auto: false, selling: true, stock: 0, progress: 0, running: false, starved: false, outPerCycle: 1, cycleTime: s.cycle }; });
+    blank(); let sellT = 0;
+    const start = i => { const s = state.stations[ids[i]]; if (!s.level || s.running) return false; if (i) { const p = state.stations[ids[i - 1]]; if (p.stock < 1) { s.starved = true; return false; } const n = Math.min(p.stock, 2 * s.outPerCycle); p.stock -= n; emit('consume', { id: ids[i - 1], amount: n }); } s.starved = false; s.running = true; s.progress = 0; return true; };
+    const e = {
+      state, on(n, f) { (fns[n] = fns[n] || []).push(f); return () => { fns[n] = fns[n].filter(g => g !== f); }; },
+      tick(dt) {
+        const m = state.boost.active ? 3 : 1; if (state.boost.active && (state.boost.timeLeft -= dt) <= 0) { state.boost.active = false; emit('boostEnd'); }
+        S.forEach((d, i) => { const s = state.stations[d.id]; if (s.auto && !s.running) start(i); if (s.running && (s.progress += dt / d.cycle) >= 1) { s.running = false; s.progress = 0; const n = s.outPerCycle * m * (i < 3 ? 2.4 : 1); s.stock += n; emit('produce', { id: d.id, amount: n }); if (s.auto) start(i); } });
+        if ((sellT += dt) > 0.6) { sellT = 0; S.forEach((d, i) => { const s = state.stations[d.id], keep = i < 3 && state.stations[ids[i + 1]].level ? 12 : 3; if (s.stock > keep) { const n = s.stock - keep; s.stock = keep; state.coins += n * d.price; emit('sell', { id: d.id, amount: n, coins: n * d.price }); } }); }
+      },
+      tapStation(id) { const ok = start(ids.indexOf(id)); if (state.stations[id].level) emit('tap', { id }); return ok; },
+      buyCost(id) { const d = S.find(s => s.id === id); return d.baseCost * Math.pow(d.growth, state.stations[id].level); },
+      buyLevels(id, n) { const s = state.stations[id], was = s.level; s.level += n || 1; if (!was) emit('unlock', { id }); emit('buy', { id, level: s.level }); for (const m of TW.DATA.milestones) if (was < m && s.level >= m) { s.outPerCycle *= 2; emit('milestone', { id, level: m }); } return true; },
+      hireHelper(id) { state.stations[id].auto = true; emit('hire', { id }); return true; },
+      activateBoost() { state.boost.active = true; state.boost.timeLeft = 15; emit('boostStart'); return true; },
+      franchise() { blank(); state.coins = 0; emit('franchise', { stars: 3 }); return true; }, blank
+    };
+    return e;
+  }
+  const engine = fakeEngine(), q = new URLSearchParams(location.search);
+  const set = (lv, auto, stock) => { engine.blank(); Object.keys(engine.state.stations).forEach((id, i) => { const s = engine.state.stations[id]; s.level = lv[i]; s.auto = !!auto[i]; s.stock = stock ? stock[i] : 0; }); };
+  const modes = {
+    new: () => { set([1, 0, 0, 0], []); engine.state.coins = 4; },
+    mid: () => { set([27, 12, 1, 0], [1, 1, 0, 0], [20, 12, 2, 0]); engine.state.coins = 30000; },
+    all: () => set([110, 60, 28, 12], [1, 1, 1, 1], [40, 30, 16, 4]),
+    max: () => set([210, 180, 160, 150], [1, 1, 1, 1], [200, 100, 60, 40]),
+    boost: () => { modes.all(); engine.activateBoost(); },
+    starved: () => set([5, 5, 5, 5], [0, 1, 1, 1])
+  };
+  if (q.get('rm')) engine.state.settings.reducedMotion = true;
+  (modes[q.get('mode')] || modes.mid)();
+  const world = TW.createWorld(document.getElementById('world'), engine);
+  world.onStationTap(id => engine.tapStation(id));
+  let pickId = 'toy'; world.onStationTap(id => { pickId = id; });
+  const acts = Object.assign({}, modes, {
+    'buy +1': () => engine.buyLevels(pickId, 1), 'buy +10': () => engine.buyLevels(pickId, 10), hire: () => engine.hireHelper(pickId), franchise: () => engine.franchise(),
+    'reduced motion': () => { const s = engine.state.settings; s.reducedMotion = !s.reducedMotion; }
+  });
+  const bar = document.getElementById('bar'); if (q.get('bar') === '0') bar.style.display = 'none';
+  for (const k in acts) { const b = document.createElement('button'); b.textContent = k; b.onclick = acts[k]; bar.appendChild(b); }
+  // step(seconds) lets a hidden tab advance the scene and measures the render cost
+  let last = performance.now();
+  const step = (sec, dt) => { dt = dt || 1 / 60; const n = Math.round(sec / dt), c = []; for (let i = 0; i < n; i++) { engine.tick(dt); const a = performance.now(); world.render(dt); c.push(performance.now() - a); } c.sort((a, b) => a - b); return { frames: n, avg: +(c.reduce((a, b) => a + b, 0) / n).toFixed(2), p95: +c[Math.floor(n * 0.95)].toFixed(2), max: +c[n - 1].toFixed(2) }; };
+  window.H = { engine, world, acts, step, paused: false };
+  (function frame(now) { const dt = Math.min(0.25, Math.max(0, (now - last) / 1000)); last = now; if (!H.paused) { engine.tick(dt); world.render(dt); } requestAnimationFrame(frame); })(last);
+})();
+</script>
+</body>
+</html>

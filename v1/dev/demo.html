@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Tiny Works</title>
+<link rel="stylesheet" href="../css/style.css">
+</head>
+<body>
+<div id="app">
+  <div id="stage"><canvas id="world"></canvas></div>
+  <div id="ui"></div>
+</div>
+<script src="../js/data.js"></script>
+<script src="../js/engine.js"></script>
+<script src="../js/world.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/ui.js"></script>
+<script>
+// Real game parts with an in-memory save: ?scene=early|mid|late|franchise&do=hire|boost|order&warp=seconds
+const q = new URLSearchParams(location.search), mem = {};
+const engine = TW.createEngine({ storage: { getItem: k => mem[k] || null, setItem: (k, v) => { mem[k] = v; }, removeItem: k => { delete mem[k]; } } });
+const S = { early: [400, [12,0,0,0], 0, 2e3], mid: [52000, [48,14,3,0], 2, 4e5], late: [840000, [72,30,22,12], 4, 2e7], franchise: [2.4e6, [80,40,32,30], 4, 1.1e8] }[q.get('scene') || 'mid'];
+engine.state.coins = S[0]; engine.state.runEarned = engine.state.totalEarned = S[3];
+TW.DATA.stations.forEach((d, i) => Object.assign(engine.state.stations[d.id], { level: S[1][i], auto: i < S[2] }));
+// hide the hints here without touching the real game's saved data
+Storage.prototype.getItem = () => '1'; Storage.prototype.setItem = () => {}; Storage.prototype.removeItem = () => {};
+engine.save(); engine.load();
+const audio = TW.createAudio(engine), world = TW.createWorld(document.getElementById('world'), engine), ui = TW.createUI(document.getElementById('ui'), engine, { world, audio });
+TW.game = { engine, world, ui, audio };
+const step = dt => { engine.tick(dt); world.render(dt); ui.update(dt); };
+for (let i = 0; i < (+q.get('warp') || 12) * 30; i++) step(1 / 30);
+const act = q.get('do');
+if (act === 'boost') engine.activateBoost();
+if (act === 'hire') { engine.state.coins = 1e7; engine.hireHelper(q.get('id') || 'wood'); }
+if (act === 'order') for (let i = 0; i < 3000 && !engine.state.order; i++) step(0.1);
+for (let i = 0; i < (+q.get('after') || 1) * 30; i++) step(1 / 30);
+if (!q.has('freeze')) { let last = performance.now(); (function f(n) { step(Math.min(0.25, Math.max(0, (n - last) / 1000))); last = n; requestAnimationFrame(f); })(last); }
+</script>
+</body>
+</html>

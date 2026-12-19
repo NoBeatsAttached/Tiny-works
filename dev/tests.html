@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Tiny Works v2 engine tests</title>
+<style>
+body{font:15px/1.5 system-ui;background:#FFF6E9;color:#3B3346;max-width:1200px;margin:32px auto;padding:0 16px}
+li.fail{color:#b3261e;font-weight:600}
+table{border-collapse:collapse;margin:8px 0 24px;font-size:13px}td,th{padding:4px 12px 4px 0;text-align:left;vertical-align:top}
+</style></head>
+<body><h1>Engine tests</h1><p id="sum">Running</p><h2>Pacing (minutes)</h2><div id="pace"></div><h2>Checks</h2><ol id="out"></ol>
+<script>
+const tag = f => '<script src="' + f + '?v=' + Date.now() + '"><\/script>';
+// The real v1 engine is loaded too, to produce genuine v1 saves. ?sim=0 skips the long pacing runs.
+document.write(tag('../v1/js/data.js') + tag('../v1/js/engine.js') + '<script>const V1 = { data: TW.DATA, create: TW.createEngine };<\/script>' + tag('../js/data.js') + tag('../js/engine.js'));
+</script>
+<script>
+const D = TW.DATA, S = D.stations, ids = S.map(s => s.id), KEY = 'tinyworks.save';
+const prevOf = S.map((d, i) => (i && S[i - 1].district === d.district ? i - 1 : -1));
+const of = id => ids.filter((x, i) => S[i].district === id);
+
+// ---------- helpers ----------
+function memStorage() {
+  const m = {};
+  return { m, getItem: k => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: k => { delete m[k]; } };
+}
+function rng(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function make(seed, storage) {
+  const c = { t: 1e12 };
+  const e = TW.createEngine({ storage: storage || memStorage(), now: () => c.t, random: rng(seed || 1) });
+  e.clock = c;
+  return e;
+}
+// Put an engine into a given state through its save format. Districts of the given stations are opened.
+function setup(stations, extra, seed) {
+  const st = memStorage(), e = make(seed, st);
+  e.save();
+  const s = JSON.parse(st.m[KEY]);
+  for (const id in stations) {
+    Object.assign(s.state.stations[id], stations[id]);
+    const k = D.districts.findIndex(d => d.id === S[ids.indexOf(id)].district);
+    D.districts.forEach((d, j) => { if (j <= k) s.state.districts[d.id].open = true; });
+  }
+  Object.assign(s.state, extra || {});
+  st.m[KEY] = JSON.stringify(s);
+  e.load();
+  return e;
+}
+const chain = (district, levels, auto) => Object.fromEntries(of(district).map((id, i) => [id, { level: levels[i] || 0, auto: auto !== false && !!levels[i] }]));
+function track(e) {
+  const n = { made: {}, used: {}, sold: {}, coins: 0, ev: {}, stars: [] };
+  const add = (o, k, v) => { o[k] = (o[k] || 0) + v; };
+  e.on('produce', p => add(n.made, p.id, p.amount));
+  e.on('consume', p => add(n.used, p.id, p.amount));
+  e.on('sell', p => { add(n.sold, p.id, p.amount); n.coins += p.coins; });
+  e.on('star', p => n.stars.push(p.id));
+  ['buy', 'unlock', 'milestone', 'hire', 'tap', 'gloves', 'district', 'boostStart', 'boostEnd', 'order', 'orderDone', 'orderExpired',
+    'ferryDock', 'ferryLeave', 'star', 'starCaught', 'glowEnd', 'franchise'].forEach(k => e.on(k, () => add(n.ev, k, 1)));
+  return n;
+}
+const healthy = e => {
+  const s = e.state;
+  return [s.coins, s.runEarned, s.totalEarned, s.incomePerSec, s.tap.power, s.ferry.timeLeft, s.starfall.timeLeft].concat(ids.map(i => s.stations[i].stock))
+    .every(v => Number.isFinite(v) && v >= 0);
+};
+const conserved = (e, n) => ids.every((id, i) => {
+  const s = e.state.stations, made = n.made[id] || 0;
+  return made === (n.used[id] || 0) + (n.sold[id] || 0) + s[id].stock &&
+    (prevOf[i] < 0 || (n.used[ids[prevOf[i]]] || 0) === S[i].need * (made + s[id].batch));
+});
+
+// ---------- simulated player ----------
+// Income model written separately from the engine; the player uses it to choose purchases and where to tap.
+const ferryAvg = 1 + (D.ferry.mult - 1) * D.ferry.stay / (D.ferry.interval + D.ferry.stay);
+const firstOf = D.districts.map(d => S.findIndex(x => x.district === d.id)), distOf = S.map(x => D.districts.findIndex(d => d.id === x.district));
+const PRICE = L => S.map((d, i) => d.price * firstOf.reduce((m, f, k) => (k > distOf[i] && L[f] ? m * D.neighborBonus : m), 1) * (d.district === 'harbor' ? ferryAvg : 1));
+function flow(L, A, T, push, P, shares) {
+  let inc = 0, left = 0;
+  for (let i = 0; i < S.length; i++) {
+    const d = S[i];
+    if (prevOf[i] < 0) left = 0;
+    let r = 0;
+    if (L[i]) {
+      const t = T ? T[i] : 0;
+      r = A[i] ? 1 / d.cycle + t * push : Math.max(t * push, Math.min(t, 1 / d.cycle + t * push));
+      r *= d.baseOut * L[i];
+      for (const m of D.milestones) if (L[i] >= m) r *= 2;
+    }
+    if (prevOf[i] >= 0) {
+      r = Math.min(r, left / d.need);
+      inc -= r * d.need * P[i - 1];
+      if (shares) shares[d.district] -= r * d.need * P[i - 1];
+    }
+    inc += r * P[i];
+    if (shares) shares[d.district] = (shares[d.district] || 0) + r * P[i];
+    left = r;
+  }
+  return inc;
+}
+const model = (L, A, stars) => flow(L, A, null, 0, PRICE(L)) * (1 + 0.1 * (stars || 0));
+// Best use of `taps` taps per second, in five equal portions.
+function tapPlan(L, A, taps, power, P) {
+  const T = S.map(() => 0);
+  let inc = flow(L, A, T, D.tap.push * power, P);
+  for (let u = 0; u < 5 && taps; u++) {
+    let best = -1, top = inc * (1 + 1e-9);
+    for (let i = 0; i < S.length; i++) {
+      if (!L[i]) continue;
+      T[i] += taps / 5;
+      const v = flow(L, A, T, D.tap.push * power, P);
+      if (v > top) { top = v; best = i; }
+      T[i] -= taps / 5;
+    }
+    if (best < 0) break;
+    T[best] += taps / 5; inc = top;
+  }
+  return { T, inc };
+}
+// taps(minutes) = taps per second; think = seconds between decisions; catches = share of stars caught
+const PLAYERS = {
+  clicker: { taps: () => 5, think: 1, boost: true, orders: true, catches: 0.6 },
+  light: { taps: m => (m < 10 ? 1 : 0.3), think: 2, boost: true, orders: true, catches: 0.2 },
+  idle: { taps: () => 0.3, think: 8, boost: false, orders: false, catches: 0 }
+};
+function simulate(who, opts) {
+  const o = Object.assign({ seed: 7, maxMin: 150, start: null, until: 'franchise', saveFor: 90 }, PLAYERS[who], opts);
+  const e = o.start || make(o.seed), s = e.state, marks = {}, unlocks = {}, r2 = rng(o.seed + 100);
+  let t = 0, nextThink = 0, credit = S.map(() => 0), plan = S.map(() => 0), tapDue = 0, taps = 0;
+  let lastBuy = 0, worstGap = 0, worstAt = 0, dry = 0, worstDry = 0, orderCoins = 0, bad = 0, harborShare = null, harborAt = 0;
+  let P = PRICE(ids.map(i => s.stations[i].level)); const mark = k => { if (!(k in marks)) marks[k] = t / 60; };
+  const offs = [e.on('orderDone', p => { orderCoins += p.reward; }), e.on('star', p => { if (r2() < o.catches) setTimeoutSim.push([t + 1.5, p.id]); })];
+  const setTimeoutSim = [];
+  const levels = () => ids.map(i => s.stations[i].level), autos = () => ids.map(i => s.stations[i].auto);
+  const power = () => (1 + D.tap.gloves.perLevel * s.tap.gloves) * s.tap.streak;
+  const choose = () => {
+    const L = levels(), A = autos(), rate = o.taps(t / 60), pw = power();
+    const base = tapPlan(L, A, rate, pw, P).inc || 0.01, star = 1 + 0.1 * s.stars;
+    // A new district is the shiny goal: save up for it once it is close.
+    for (const d of D.districts) {
+      const c = e.canOpenDistrict(d.id);
+      if (s.districts[d.id].open) continue;
+      if (c.needPrev || c.needStars) break;
+      if (c.ok) return { act: () => e.openDistrict(d.id), name: 'open ' + d.id };
+      if (c.needCoins <= base * star * o.saveFor) return null;
+      break;
+    }
+    // Automation is the next goal: a helper that is close is hired before anything else.
+    for (let i = 0; i < S.length; i++) {
+      const h = S[i].helper.cost;
+      if (!L[i] || A[i]) continue;
+      if (h <= s.coins) return { act: () => e.hireHelper(ids[i]), name: 'hire ' + ids[i] };
+      if (h - s.coins <= base * star * 20) return null;
+    }
+    let best = null;
+    const consider = (cost, L2, A2, p2, act, name) => {
+      const gain = tapPlan(L2, A2, rate, p2, P).inc - base;
+      if (gain <= base * 1e-6) return;
+      const score = Math.max(0, cost - s.coins) / base + cost / gain;
+      if (!best || score < best.score) best = { score, act, name };
+    };
+    S.forEach((d, i) => {
+      const id = d.id, p = prevOf[i];
+      if (!s.districts[d.district].open || (p >= 0 && !L[p])) return;
+      const steps = [1], m = e.nextMilestone(id);
+      if (L[i] && m && m - L[i] <= 12 && m - L[i] > 1) steps.push(m - L[i]);
+      steps.forEach(k => { const L2 = L.slice(); L2[i] += k; consider(e.buyCost(id, k), L2, A, pw, () => e.buyLevels(id, 1), id); });
+      if (!L[i]) { // a new station is judged with its helper in mind
+        const L2 = L.slice(), A2 = A.slice(); L2[i] = 1; A2[i] = true;
+        consider(e.buyCost(id, 1) + d.helper.cost * 0.6, L2, A2, pw, () => e.buyLevels(id, 1), id);
+      }
+      if (L[i] && !A[i]) { // discounted, because a helper also frees the hands
+        const A2 = A.slice(); A2[i] = true;
+        consider(d.helper.cost * 0.6, L, A2, pw, () => e.hireHelper(id), 'hire ' + id);
+      }
+      if (p >= 0 && L[i]) { // this station together with its supplier
+        const L2 = L.slice(); L2[i]++; L2[p]++;
+        consider(e.buyCost(id, 1) + e.buyCost(ids[p], 1), L2, A, pw, () => e.buyLevels(ids[p], 1), ids[p]);
+      }
+    });
+    if (rate >= 1) consider(e.glovesCost(), L, A, pw * (1 + D.tap.gloves.perLevel * (s.tap.gloves + 1)) / (1 + D.tap.gloves.perLevel * s.tap.gloves), () => e.buyGloves(), 'gloves');
+    return best;
+  };
+  const affordable = () => e.glovesCost() <= s.coins || S.some((d, i) => e.maxAffordable(d.id) > 0 ||
+    (s.stations[d.id].level && !s.stations[d.id].auto && s.coins >= d.helper.cost)) || D.districts.some(d => e.canOpenDistrict(d.id).ok);
+  while (t < o.maxMin * 60) {
+    e.tick(0.1); t += 0.1; e.clock.t += 100;
+    const rate = o.taps(t / 60);
+    for (tapDue += rate * 0.1; tapDue >= 1; tapDue--) {
+      let k = -1;
+      plan.forEach((w, i) => { credit[i] += w / rate; if (w && (k < 0 || credit[i] > credit[k])) k = i; });
+      if (k < 0) continue;
+      credit[k]--;
+      if (e.tapStation(ids[k])) taps++;
+    }
+    while (setTimeoutSim.length && setTimeoutSim[0][0] <= t) e.catchStar(setTimeoutSim.shift()[1]);
+    if (t < nextThink) continue;
+    nextThink = t + o.think;
+    dry = affordable() ? 0 : dry + o.think; worstDry = Math.max(worstDry, dry);
+    if (o.orders) e.fulfillOrder();
+    if (o.boost) e.activateBoost();
+    for (let k = 0; k < 20; k++) {
+      P = PRICE(levels()); const b = choose(), L = levels();
+      if (!b || !b.act()) break;
+      if (t - lastBuy > worstGap) { worstGap = t - lastBuy; worstAt = t / 60; }
+      lastBuy = t;
+      mark(b.name);
+      ids.forEach((id, i) => {
+        if (L[i] || !s.stations[id].level) return;
+        mark('unlock ' + id);
+        const A2 = autos(); A2[i] = true; // once its helper is there
+        unlocks[id] = model(levels(), A2) / model(L, autos());
+      });
+      if (b.name === 'open harbor') harborAt = t;
+    }
+    if (harborAt && harborShare === null && t > harborAt + 600) {
+      const sh = {}; flow(levels(), autos(), null, 0, P, sh); harborShare = sh.toytown / (sh.toytown + sh.harbor);
+    }
+    P = PRICE(levels()); const rateNow = o.taps(t / 60); plan = tapPlan(levels(), autos(), rateNow, power(), P).T;
+    if (plan.every(v => !v)) plan[0] = rateNow;
+    if (!healthy(e)) bad++;
+    if (e.canFranchise()) mark('franchise');
+    if (typeof o.until === 'function' ? o.until(e) : o.until === 'franchise' ? 'franchise' in marks : s.stations.box.level > 0) break;
+  }
+  offs.forEach(f => f());
+  const shares = {}; flow(levels(), autos(), null, 0, P, shares);
+  return { e, marks, unlocks, bad, minutes: t / 60, worstGap, worstAt, worstDry, orderShare: orderCoins / s.runEarned, harborShare, shares,
+    levels: levels(), gloves: s.tap.gloves, tapGain: tapPlan(levels(), autos(), o.taps(t / 60), power(), P).inc / model(levels(), autos()) };
+}
+
+// ---------- checks ----------
+const res = [];
+const ok = (c, name, info) => { res.push([!!c, name + (info !== undefined ? ' (' + info + ')' : '')]); };
+const near = (a, b, tol) => Math.abs(a - b) <= tol * Math.max(1, Math.abs(b));
+const toy = chain('toytown', [60, 40, 25, 10]), harbor = chain('harbor', [40, 30, 22, 10]), jungle = chain('jungle', [40, 30, 22, 10]);
+const all = Object.assign({}, toy, harbor, jungle, ...D.districts.slice(3).map(d => chain(d.id, [40, 30, 22, 10])));
+
+function unitChecks() {
+  let e, e2, n, s;
+  // New game
+  e = make(); s = e.state;
+  ok(s.coins === 0 && s.stations.wood.level === 1 && ids.slice(1).every(i => s.stations[i].level === 0), 'New game: no coins, Grove level 1, rest locked');
+  ok(s.districts.toytown.open && !s.districts.harbor.open && !s.districts.jungle.open && s.tap.gloves === 0 && s.tap.streak === 1 && s.tap.power === 1, 'New game: one district, no gloves');
+  ok(s.settings.musicVolume === 0.6 && s.settings.soundVolume === 0.8 && s.settings.music === true, 'Volume defaults');
+  ok(e.setSetting('musicVolume', 3) && s.settings.musicVolume === 1 && !e.setSetting('musicVolume', NaN) && !e.setSetting('nope', 1) && e.setSetting('sound', false) && s.settings.sound === false, 'Settings are checked');
+  e.tick(5);
+  ok(s.runEarned === 0 && !s.stations.wood.running, 'Nothing runs without a tap or helper');
+
+  // Tapping
+  e = make(); s = e.state; n = track(e);
+  ok(e.tapStation('wood') && near(s.stations.wood.progress, D.tap.push * s.tap.power, 1e-6), 'A tap starts the cycle and pushes it');
+  e.tick(3);
+  ok(n.made.wood === 1 && !s.stations.wood.running, 'A hand-run cycle finishes by itself, then rests');
+  ok(!e.tapStation('plank') && !e.tapStation('berry') && !e.tapStation('nope') && !e.tapStation('constructor'), 'Locked or unknown stations cannot be tapped');
+  e = setup(toy, { tap: { gloves: D.tap.gloves.max } }); s = e.state; n = track(e); e.tick(20);
+  let got = 0;
+  for (let k = 0; k < 400; k++) { for (const i of ids.slice(0, 4)) if (e.tapStation(i)) got++; e.tick(0.05); }
+  ok(got <= 15 * 20 + 15 && got >= 15 * 19, 'At most 15 taps a second', (got / 20).toFixed(1) + '/s');
+  ok(conserved(e, n) && healthy(e), 'Strong taps conserve goods'); ok(near(n.coins, s.coins, 1e-9), 'Coins equal sales while tapping');
+  let count = 0; e.tick(2);
+  for (let k = 0; k < 100; k++) if (e.tapStation('wood')) count++;
+  ok(count === 15, 'A burst in one frame is capped too', count);
+  ok(s.tap.streak === D.tap.streak.max, 'Streak climbs to its maximum');
+  e.tick(D.tap.streak.hold - 0.2); const held = s.tap.streak; e.tick(0.6); const fading = s.tap.streak; e.tick(5);
+  ok(held === D.tap.streak.max && fading < held && fading > 1 && s.tap.streak === 1, 'Streak holds, then fades smoothly');
+  e = setup(toy); n = track(e); e.tick(3); const m0 = n.made.wood; for (let k = 0; k < 10; k++) { e.tapStation('wood'); e.tick(0.1); }
+  ok(n.made.wood - m0 > 2 * e.state.stations.wood.outPerCycle, 'Taps speed up a station that has a helper');
+  e = setup({ wood: { level: 1 }, plank: { level: 1 } });
+  ok(!e.tapStation('plank') && e.state.stations.plank.starved && e.state.tap.streak === 1, 'No input means starved, and the tap does not count');
+  for (let k = 0; k < 4; k++) { e.tapStation('wood'); e.tick(1.1); }
+  ok(!e.state.stations.plank.starved, 'Starved clears when input arrives');
+
+  // Gloves
+  e = setup({}, { coins: 1e15 }); s = e.state; n = track(e);
+  const cost = e.glovesCost();
+  ok(cost === D.tap.gloves.baseCost && e.buyGloves() && s.coins === 1e15 - cost && near(s.tap.power, 1 + D.tap.gloves.perLevel, 1e-9) && n.ev.gloves === 1, 'Gloves raise tap power');
+  s.coins = Infinity; while (e.buyGloves());
+  ok(s.tap.gloves === D.tap.gloves.max && e.glovesCost() === Infinity, 'Gloves stop at their maximum');
+  ok(!make().buyGloves(), 'Gloves need coins');
+
+  // Buying
+  e = setup({}, { coins: 1e5 }); s = e.state; n = track(e);
+  ok(!e.buyLevels('wood', 0) && !e.buyLevels('wood', -3) && !e.buyLevels('wood', NaN) && s.coins === 1e5, 'Invalid amounts refused');
+  const c10 = e.buyCost('wood', 10); let c = 0;
+  for (let k = 0; k < 10; k++) { c += e.buyCost('wood', 1); e.buyLevels('wood', 1); }
+  ok(c === c10 && s.coins === 1e5 - c && n.ev.milestone === 1 && e.nextMilestone('wood') === 25, 'Bulk price equals single prices, milestone reached');
+  const m = e.maxAffordable('wood');
+  ok(e.buyCost('wood', m) <= s.coins && e.buyCost('wood', m + 1) > s.coins, 'maxAffordable is exact', m);
+  ok(e.maxAffordable('toy') === 0 && !e.buyLevels('toy', 1), 'Stations unlock in order');
+
+  // Districts
+  e = setup(toy, { coins: 0 }); s = e.state; n = track(e);
+  let q = e.canOpenDistrict('harbor');
+  ok(!q.ok && q.needCoins === D.districts[1].cost && q.needStars === 0 && q.needPrev === false && !e.openDistrict('harbor'), 'Harbor needs coins');
+  q = e.canOpenDistrict('jungle');
+  ok(!q.ok && q.needPrev && q.needStars === D.districts[2].stars && !e.canOpenDistrict('toytown').ok && !e.canOpenDistrict('x').ok, 'Jungle needs the harbor and stars');
+  s.coins = 1e14;
+  ok(e.maxAffordable('berry') === 0 && !e.buyLevels('berry', 1) && !e.hireHelper('berry'), 'Closed districts sell nothing');
+  ok(e.openDistrict('harbor') && s.stations.berry.level === 1 && s.coins === 1e14 - D.districts[1].cost && n.ev.district === 1 && !e.openDistrict('harbor'), 'Opening gives the first station');
+  ok(!e.openDistrict('jungle'), 'Jungle stays shut without a star'); s.stars = 1; ok(e.openDistrict('jungle') && s.stations.cocoa.level === 1, 'Jungle opens with a star');
+  ok(e.buyLevels('jam', 1) && e.buyLevels('choc', 1) && !e.buyLevels('cake', 1), 'Chains unlock inside their own district');
+
+  // Conservation and dt
+  const totals = [0.016, 0.1, 0.25, 1, 7, 600].map(dt => {
+    const e = setup(all, {}, 3), n = track(e);
+    for (let k = Math.round(600 / dt); k > 0; k--) e.tick(dt);
+    ok(conserved(e, n) && healthy(e) && near(n.coins, e.state.coins, 1e-9), 'All districts conserve goods and coins at dt ' + dt);
+    return e.state.coins;
+  });
+  ok(Math.max(...totals) / Math.min(...totals) < 1.02, 'Same income at any dt', totals.map(v => v.toExponential(3)).join(', '));
+  e = setup(toy, { coins: 7 }); [0, -5, NaN, undefined, 'x'].forEach(x => e.tick(x)); ok(e.state.coins === 7, 'Bad dt ignored');
+
+  // Income, offline
+  const trip = D.ferry.interval + D.ferry.stay;
+  const measure = (st, time) => { const e = setup(st), n = track(e); e.tick(60); const c = n.coins; for (let k = 0; k < time / 5; k++) { e.tick(5); e.dismissOrder(); } return (n.coins - c) / time; };
+  const real = measure(all, trip * 12), mod = model(ids.map(i => all[i].level), ids.map(() => true));
+  ok(near(real, mod, 0.05), 'Income matches the independent model', (real / mod).toFixed(3));
+  e = setup(all); const off = e.applyOffline(trip * 10);
+  ok(near(off.coins / (trip * 10), real * D.offline.rate, 0.05), 'Offline pays the set share, ferry averaged', (off.coins / trip / 10 / real).toFixed(3));
+  e = setup(all, { starfall: { glow: 10, timeLeft: 20 } }); e2 = setup(all);
+  ok(e.applyOffline(7200).coins === e2.applyOffline(7200).coins && e.state.starfall.glow === 0 && e.state.starfall.timeLeft === 0, 'Offline ignores glow, and the glow is gone after');
+  ok(e2.applyOffline(1e9).seconds === D.offline.capHours * 3600 && [-5, NaN, undefined].every(x => e2.applyOffline(x).coins === 0) && make().applyOffline(1e4).coins === 0, 'Offline is capped; bad time or no helpers pay nothing');
+
+  // Ferry
+  e = setup(Object.assign({}, toy, harbor)); s = e.state; n = track(e); e.tick(D.ferry.interval + 0.05);
+  ok(s.ferry.docked && n.ev.ferryDock === 1 && near(s.ferry.timeLeft, D.ferry.stay, 0.02), 'Ferry docks on time');
+  const before = e.state.ferry.timeLeft; e.applyOffline(trip * 7);
+  ok(s.ferry.docked && near(s.ferry.timeLeft, before, 1e-6), 'Whole round trips away leave the ferry where it was'); e.applyOffline(D.ferry.stay);
+  ok(!s.ferry.docked && n.ev.ferryLeave === 1 && s.ferry.timeLeft <= D.ferry.interval, 'Ferry keeps sailing while away');
+  e = setup(toy); n = track(e); e.tick(400); ok(!n.ev.ferryDock && !n.ev.star, 'No ferry or stars while their districts are closed');
+  let sale = [0, 0]; e = setup(harbor); e.on('sell', p => { if (p.id === 'cake') sale[e.state.ferry.docked ? 1 : 0] = p.coins / p.amount; if (p.id === 'cake') return; }); e.tick(trip);
+  ok(near(sale[1] / sale[0], D.ferry.mult, 1e-9), 'Docked sales pay the ferry rate');
+  const ferryRun = (hold, levels) => {
+    const e = setup(Object.assign({}, chain('toytown', [1], false), chain('harbor', levels))), n = track(e), hs = of('harbor').filter(i => e.state.stations[i].level);
+    for (let k = 0; k < trip * 20 * 2; k++) {
+      e.tick(0.5); e.dismissOrder();
+      if (hold) hs.forEach(i => { if (e.state.stations[i].selling !== e.state.ferry.docked) e.toggleSelling(i); });
+    }
+    return n.coins;
+  };
+  [[10], [25, 12], [40, 30, 22, 10]].forEach(l => { const g = ferryRun(true, l) / ferryRun(false, l) - 1; ok(g >= 0.15 && g <= 0.35, 'Holding goods for the ferry earns 15-35% more, levels ' + l.join('/'), '+' + (g * 100).toFixed(1) + '%'); });
+
+  // Starfall
+  e = setup(all); s = e.state; n = track(e); e.tick(60);
+  ok(n.ev.star >= 5 && n.ev.star <= 13, 'Stars fall', n.ev.star + ' in a minute');
+  ok(!e.catchStar(n.stars[0]) && !e.catchStar(999) && !e.catchStar(undefined) && s.starfall.glow === 0, 'Expired and unknown stars are refused');
+  let seen = n.stars.length; while (n.stars.length === seen) e.tick(0.1);
+  const id = n.stars[seen], out0 = s.stations.cocoa.outPerCycle, wood0 = s.stations.wood.outPerCycle;
+  ok(e.catchStar(id) && !e.catchStar(id) && s.starfall.glow === 1 && n.ev.starCaught === 1, 'A star is caught once');
+  ok(s.stations.cocoa.outPerCycle === Math.floor(out0 * (1 + D.starfall.glowPer) + 1e-9) && s.stations.wood.outPerCycle === wood0, 'Glow lifts jungle output only');
+  e.tick(D.starfall.glowHold + 0.2); ok(s.starfall.glow === 0 && n.ev.glowEnd === 1 && s.stations.cocoa.outPerCycle === out0, 'Glow fades without catches');
+  e.on('star', p => e.catchStar(p.id)); e.tick(200); ok(s.starfall.glow === D.starfall.glowMax && conserved(e, n), 'Glow stops at its maximum, goods conserved');
+
+  // Boost
+  e = setup(toy); s = e.state; const o0 = s.stations.wood.outPerCycle;
+  ok(e.activateBoost() && !e.activateBoost() && s.stations.wood.outPerCycle === o0 * D.boost.mult, 'Boost multiplies output');
+  e.tick(D.boost.duration + 0.01); ok(!s.boost.active && !e.activateBoost() && s.stations.wood.outPerCycle === o0, 'Boost ends, cooldown begins'); e.tick(D.boost.cooldown); ok(e.activateBoost(), 'Boost becomes ready again');
+
+  // Dead ends
+  let stuck = 0;
+  for (let mask = 0; mask < 16; mask++) {
+    const e = setup(chain('toytown', [1, 1, 1, 1], false), {}, mask + 1);
+    const flip = () => of('toytown').forEach((id, i) => { if (mask >> i & 1) e.toggleSelling(id); });
+    flip(); let paid = false;
+    for (let k = 0; k < 1200 && !paid; k++) { ids.forEach(i => e.tapStation(i)); e.tick(0.5); e.fulfillOrder(); if (k === 300) flip(); paid = e.buyLevels('wood', 1); }
+    if (!paid) stuck++;
+  }
+  ok(stuck === 0, 'No dead end in any of the 16 selling settings');
+
+  // Orders
+  let total = 0, done = 0, tight = 0, poor = 0, rich = 0, trivial = 0, instant = 0, reach = {};
+  [
+    chain('toytown', [3]), chain('toytown', [2, 30]), chain('toytown', [30, 20, 5]), toy,
+    Object.assign({}, toy, chain('harbor', [1], false)), Object.assign({}, toy, harbor),
+    Object.assign({}, toy, harbor, chain('jungle', [1], false)), all, Object.assign({}, chain('toytown', [1], false), chain('harbor', [25, 12]))
+  ].forEach((st, k) => {
+    for (let seed = 1; seed <= 25; seed++) {
+      const e = setup(st, {}, seed);
+      for (let t = 0; t < 600 && !e.state.order; t++) e.tick(0.5);
+      const o = e.state.order; if (!o) { poor++; continue; }
+      const d = S[ids.indexOf(o.goodId)], sale = d.price * o.amount, inc = model(ids.map(i => e.state.stations[i].level), ids.map(i => e.state.stations[i].auto));
+      total++; (reach[k] = reach[k] || new Set()).add(d.district);
+      if (o.reward < 1.5 * sale) poor++; if (o.reward > 45 * inc && o.reward > 2 * sale + 1) rich++; if (o.reward < 2 * inc) trivial++;
+      if (e.state.stations[o.goodId].stock >= o.amount) instant++;
+      while (e.state.order === o) { e.tick(0.5); if (e.fulfillOrder()) { done++; if (o.timeLeft < 10) tight++; } }
+    }
+  });
+  ok(done === total && total > 200, 'Orders can be filled without tapping', done + ' of ' + total); ok(tight === 0, 'Orders leave at least 10 s spare', tight + ' tight');
+  ok(poor === 0, 'Rewards are at least 1.5x the sale value'); ok(rich === 0, 'Rewards are at most about 45 s of income');
+  ok(trivial === 0, 'Rewards are worth at least 2 s of total income', trivial + ' trivial'); ok(instant === 0, 'No order is already filled when it arrives', instant);
+  ok(true, 'Info: districts asked for, per stage: ' + Object.values(reach).map(x => [...x].join('+')).join(' | '));
+  const orderRun = fill => { const e = setup(all, {}, 5); for (let k = 0; k < 7200; k++) { e.tick(0.5); if (fill) e.fulfillOrder(); else e.dismissOrder(); } return e.state.coins; };
+  const gain = orderRun(true) / orderRun(false) - 1; ok(gain > 0.05 && gain < 0.5, 'Filling orders beats dismissing them, without dominating', '+' + Math.round(gain * 100) + '%');
+  e = setup(chain('toytown', [3])); s = e.state; n = track(e); while (!s.order) e.tick(0.5); const amt = s.order.amount; while (s.stations.wood.stock < amt) e.tick(0.5); e.tick(5); ok(s.stations.wood.stock >= amt, 'Stock for an order is not sold'); e.tick(60); ok(n.ev.orderExpired === 1, 'An unfilled order expires');
+
+  // Saves
+  const V1save = () => { const st = memStorage(), keep = TW.DATA; TW.DATA = V1.data; const o = V1.create({ storage: st, now: () => 1e12, random: rng(4) });
+    o.state.coins = 1e7; o.buyLevels('wood', 40); o.hireHelper('wood'); o.buyLevels('plank', 12); o.hireHelper('plank'); o.buyLevels('toy', 3); o.toggleSelling('toy'); o.setSetting('music', false); o.state.stars = 3; o.state.runEarned = 1.1e8; o.state.totalEarned = 2e8; o.tick(100); o.activateBoost(); o.tick(3); o.save(); TW.DATA = keep; return { st, o }; };
+  const { st: old, o: v1 } = V1save(); e = make(1, old); const rep0 = e.load(); s = e.state;
+  ok(rep0 === null && s.coins === v1.state.coins && s.stars === 3 && near(s.runEarned / D.franchise.unlockEarned, v1.state.runEarned / V1.data.franchise.unlockEarned, 1e-9) && s.totalEarned === v1.state.totalEarned && of('toytown').every(i => ['level', 'auto', 'selling', 'stock', 'progress', 'batch', 'running'].every(k => s.stations[i][k] === v1.state.stations[i][k])) &&
+    s.settings.music === false && s.settings.musicVolume === 0.6 && s.boost.active && JSON.stringify(s.order) === JSON.stringify(v1.state.order) && s.districts.toytown.open && !s.districts.harbor.open, 'A real v1 save loads with all progress');
+  e.tick(50); ok(healthy(e) && e.canOpenDistrict('harbor').ok, 'The v1 game plays on in v2'); ok(e.pendingStars() === 2 && v1.pendingStars() === 2, 'Stars waiting in a v1 run are still waiting in v2');
+  const st = memStorage(); e = setup(all, { coins: 1e12, tap: { gloves: 4 }, stars: 2 }); n = track(e); e.setSetting('soundVolume', 0.25); while (!n.ev.star) e.tick(0.1); e.catchStar(n.stars[0]); e.tick(1);
+  st.setItem(KEY, JSON.stringify({ v: 2, t: 1e12, state: e.state })); e2 = make(1, st); const refS = e2.state, refW = e2.state.stations.berry, refF = e2.state.ferry; e2.load();
+  ok(['tap', 'ferry', 'starfall', 'districts', 'settings', 'stations', 'boost'].every(k => { const a = JSON.parse(JSON.stringify(e.state[k])), b = JSON.parse(JSON.stringify(e2.state[k])); if (k === 'tap') { a.streak = b.streak = 1; a.power = b.power = 1; } return JSON.stringify(a) === JSON.stringify(b); }) && e2.state.coins === e.state.coins, 'Save and load keep districts, gloves, ferry, glow and settings');
+  ok(refS === e2.state && refW === e2.state.stations.berry && refF === e2.state.ferry, 'State objects keep their identity');
+  ok(!e2.catchStar(n.stars[0]), 'Stars from before a load are gone');
+  st.setItem(KEY, JSON.stringify({ v: 2, t: 1e12 - 3600e3, state: e.state })); const rep = e2.load(); ok(rep && rep.seconds === 3600 && rep.coins > 0 && e2.state.starfall.glow === 0 && healthy(e2), 'Load pays for time away');
+  st.setItem(KEY, JSON.stringify({ v: 2, t: 2e12, state: e.state })); ok(e2.load() === null && e2.state.coins === e.state.coins, 'A clock set back pays nothing');
+  ['', 'null', '{', '[]', '42', '"x"', '{"state":null}', '{"state":[]}', '{"v":0,"state":{"coins":"12","stations":{"wood":null}}}',
+    '{"v":99,"t":"z","state":{"coins":-5,"stars":null,"runEarned":1e999,"stations":{"wood":{"level":-2,"stock":-9},"toy":{"level":5},"berry":{"level":9}},"order":{"goodId":"zzz"},"boost":7,"settings":4,"tap":8,"ferry":null,"starfall":"x","districts":[]}}',
+    '{"v":2,"state":{"districts":{"harbor":{"open":true},"jungle":{"open":true}},"tap":{"gloves":-4},"ferry":{"docked":"y","timeLeft":-9},"starfall":{"glow":1e9,"timeLeft":null},"settings":{"musicVolume":"loud"}}}',
+    '{"v":2,"state":{"districts":{"jungle":{"open":true}},"tap":{"gloves":1e9},"stations":{"wood":{"level":1.5,"running":true,"progress":9,"batch":null,"stock":"a"},"cocoa":{"level":4}},"order":{"goodId":"wood","amount":null,"reward":1,"timeLeft":5}}}'
+  ].forEach(text => {
+    const x = memStorage(); x.m[KEY] = text; const e = make(1, x); let threw = false;
+    try { e.load(); e.tick(100); for (let k = 0; k < 40; k++) { e.tapStation('wood'); e.tick(1); } } catch (err) { threw = true; }
+    const t = e.state; ok(!threw && healthy(e) && t.coins > 0 && t.stations.toy.level === 0 && (t.districts.harbor.open || (!t.districts.jungle.open && !t.stations.berry.level && !t.stations.cocoa.level)) && t.tap.gloves >= 0 && t.tap.gloves <= D.tap.gloves.max && t.starfall.glow <= D.starfall.glowMax, 'Damaged save is safe: ' + (text.slice(0, 50) || 'empty'));
+  });
+  { const x = memStorage(); x.m[KEY] = JSON.stringify({ v: 2, t: 1e12, state: { coins: 50, stars: 1, districts: { harbor: { open: true }, peak: { open: true } }, stations: { wood: { level: 5 }, berry: { level: 3 }, dust: { level: 9, auto: true, stock: 7 }, glass: { level: 4 }, lantern: { level: 2 }, globe: { level: 1 } } } });
+    const e = make(1, x); e.load(); const t = e.state; ok(t.districts.jungle.open && t.stations.cocoa.level === 9 && t.stations.cocoa.auto && t.stations.choc.level === 4 && t.stations.bonbon.level === 2 && t.stations.box.level === 1 && healthy(e), 'A Starlight Peak save becomes a Chocolate Jungle save'); }
+  const dead = { getItem() { throw 1; }, setItem() { throw 1; }, removeItem() { throw 1; } }; e = make(1, dead); ok(e.load() === null && e.save() === false && e.reset(), 'Blocked storage does not throw');
+
+  // Franchise
+  e = setup(all, { coins: 10, runEarned: D.franchise.unlockEarned * 9.5, totalEarned: D.franchise.unlockEarned * 9.5, stars: 1, tap: { gloves: 5 }, starfall: { glow: 5, timeLeft: 9 }, ferry: { docked: true, timeLeft: 3 } });
+  s = e.state; n = track(e); e.setSetting('musicVolume', 0.1);
+  ok(e.pendingStars() === 3 && e.franchise() && s.stars === 4 && s.coins === 0 && ids.slice(1).every(i => !s.stations[i].level) && s.stations.wood.level === 1 && s.settings.musicVolume === 0.1, 'Franchise resets the run, keeps stars and settings');
+  ok(!s.districts.harbor.open && !s.districts.jungle.open && s.districts.toytown.open && s.tap.gloves === 0 && s.tap.power === 1 && !s.ferry.docked && s.starfall.glow === 0, 'Franchise closes districts and clears gloves, ferry and glow');
+  e.tick(200); ok(!n.ev.ferryDock && !n.ev.star && !e.franchise(), 'Nothing from closed districts runs on');
+  e.reset(); ok(s.stars === 0 && s.totalEarned === 0 && s.settings.musicVolume === 0.1, 'Reset clears progress, keeps settings');
+
+  // Events
+  e = setup(toy); let calls = 0; const offFn = e.on('sell', () => calls++); e.on('sell', () => { throw new Error('expected'); });
+  const ce = console.error; console.error = () => {}; e.tick(20); offFn(); const was = calls; e.tick(5); console.error = ce;
+  ok(calls === was && was > 0 && was <= 160, 'Unsubscribe works, a bad listener is contained, sell events are limited', was + ' in 20 s');
+}
+
+// Targets from CONTRACT.md as [low, high] minutes for the clicker. Do not loosen these to pass.
+// Lead's targets for the dialled-in v2 (quicker than the first v2 blueprint, at the player's request).
+const TARGET = { 'hire wood': [0.15, 0.7], 'unlock plank': [0.8, 1.9], 'hire plank': [1, 2.5], 'unlock toy': [3, 4.9], 'hire toy': [3.5, 7.2], 'unlock music': [5.5, 10], 'hire music': [7, 14], 'open harbor': [9, 16], franchise: [27, 45] };
+const PEAK_TARGET = [12, 22];
+const LIGHT_RATIO = [1, 2.4];
+const pause = () => new Promise(r => setTimeout(r, 0));
+const show = () => {
+  const failed = res.filter(r => !r[0]).map(r => r[1]);
+  document.getElementById('out').innerHTML = res.map(r => '<li class="' + (r[0] ? 'ok' : 'fail') + '">' + (r[0] ? 'Pass: ' : 'FAIL: ') + r[1].replace(/</g, '&lt;') + '</li>').join('');
+  const line = (res.length - failed.length) + ' passed, ' + failed.length + ' failed';
+  document.getElementById('sum').textContent = line;
+  return { line, failed };
+};
+function table(runs) {
+  const cols = [...Object.keys(TARGET).slice(0, -1), ...ids.slice(5, 12).flatMap(i => (i === 'cocoa' ? ['open jungle'] : ['unlock ' + i])), 'franchise'];
+  return '<table><tr><th>Milestone</th>' + runs.map(r => '<th>' + r[0] + '</th>').join('') + '</tr>' +
+    cols.map(c => '<tr><td>' + c + '</td>' + runs.map(([, r]) => '<td>' + (c in r.marks ? r.marks[c].toFixed(1) : '-') + '</td>').join('') + '</tr>').join('') +
+    [['longest wait between purchases', r => Math.round(r.worstGap) + ' s at ' + r.worstAt.toFixed(0)], ['longest with nothing affordable', r => r.worstDry + ' s'], ['income from orders', r => Math.round(r.orderShare * 100) + '%'],
+      ['levels at the end', r => r.levels.join(' ')], ['gloves', r => r.gloves], ['income with tapping, at the end', r => 'x' + r.tapGain.toFixed(2)],
+      ['income share at the end', r => Object.entries(r.shares).map(([k, v]) => k + ' ' + Math.round(100 * v / Object.values(r.shares).reduce((a, b) => a + b)) + '%').join(', ')],
+      ['Toy Town share 10 min after harbor opens', r => (r.harborShare === null ? '-' : Math.round(r.harborShare * 100) + '%')],
+      ['total income change per unlock', r => Object.entries(r.unlocks).map(([k, v]) => k + ' +' + ((v - 1) * 100).toFixed(0) + '%').join(', ')]]
+      .map(([k, f]) => '<tr><td>' + k + '</td>' + runs.map(([, r]) => '<td>' + f(r) + '</td>').join('') + '</tr>').join('') + '</table>';
+}
+async function pacing() {
+  const runs = [], first = {};
+  for (const [who, seed] of [['clicker', 7], ['clicker', 21], ['light', 7], ['idle', 7]]) {
+    const r = simulate(who, { seed }), name = who + (seed === 7 ? '' : ', seed ' + seed);
+    runs.push([name + ', run 1', r]); if (seed === 7) first[who] = r;
+    ok(!r.bad && 'franchise' in r.marks, name + ': reaches franchise with healthy values');
+    if (who === 'clicker') for (const k in TARGET) ok(r.marks[k] >= TARGET[k][0] && r.marks[k] <= TARGET[k][1], name + ': ' + k + ' in ' + TARGET[k].join('-') + ' min', r.marks[k] && r.marks[k].toFixed(2));
+    ok(r.worstDry < 90, name + ': never 90 s without something affordable', r.worstDry + ' s');
+    document.getElementById('sum').textContent = 'Simulated ' + name; await pause();
+  }
+  for (const k of ['unlock plank', 'unlock toy', 'unlock music', 'open harbor', 'franchise']) { const q = first.light.marks[k] / first.clicker.marks[k]; ok(q >= LIGHT_RATIO[0] && q <= LIGHT_RATIO[1], 'Light tapper about 1.5x slower: ' + k, 'x' + q.toFixed(2)); }
+  for (const who of ['clicker', 'light', 'idle']) {
+    const e = first[who].e, shot = Object.assign({}, first[who]); e.franchise();
+    const r = simulate(who, { start: e, until: 'jungle' }); runs.push([who + ', run 2', r]);
+    ok(!r.bad && 'unlock box' in r.marks, who + ': opens all of Chocolate Jungle in run 2', r.minutes.toFixed(1) + ' min'); ok(r.worstDry < 90, who + ' run 2: never 90 s without something affordable', r.worstDry + ' s');
+    if (who === 'clicker') ok(r.marks['open jungle'] >= PEAK_TARGET[0] && r.marks['open jungle'] <= PEAK_TARGET[1], 'clicker: Chocolate Jungle opens ' + PEAK_TARGET.join('-') + ' min into run 2', r.marks['open jungle'] && r.marks['open jungle'].toFixed(1));
+    await pause();
+  }
+  const up = runs.flatMap(([n, r]) => Object.entries(r.unlocks).map(([k, v]) => [v, k + ' in ' + n])).sort((a, b) => a[0] - b[0])[0];
+  ok(up[0] >= 1.05, 'Every new station lifts total income by 5% or more at once', 'least: ' + up[1] + ' +' + ((up[0] - 1) * 100).toFixed(1) + '%');
+  ok(runs.every(([, r]) => r.harborShare === null || r.harborShare > 0.03), 'Toy Town still earns over 3% 10 min after the harbor opens', runs.map(([, r]) => (r.harborShare === null ? '-' : Math.round(r.harborShare * 100) + '%')).join(', '));
+  document.getElementById('pace').innerHTML = table(runs);
+}
+// ?campaign=clicker|light|idle: a whole playthrough. Each run lasts until it has earned the stars the next district needs.
+async function campaign(who) {
+  const log = []; let e = null, total = 0;
+  const need = [1, ...D.districts.slice(3).map(d => d.stars)];
+  for (let n = 0; n <= need.length; n++) {
+    const goal = need[n], last = D.districts[Math.min(D.districts.length - 1, n + 1)];
+    const done = x => goal !== undefined ? x.canFranchise() && x.state.stars + x.pendingStars() >= goal : x.state.stations[ids[ids.length - 1]].level > 0;
+    const r = simulate(who, { start: e, until: done, maxMin: 600 }); e = r.e; total += r.minutes;
+    const opens = Object.fromEntries(Object.entries(r.marks).filter(([k]) => /^open|^unlock/.test(k)).map(([k, v]) => [k.replace('unlock ', ''), +v.toFixed(1)]));
+    log.push({ run: n + 1, min: +r.minutes.toFixed(1), total: +total.toFixed(1), reached: done(e), stars: e.state.stars, pending: e.pendingStars(), worstDry: r.worstDry, worstGap: Math.round(r.worstGap), coins: e.state.coins.toExponential(1), least: Object.entries(r.unlocks).sort((a, b) => a[1] - b[1]).slice(0, 2).map(x => x[0] + ' +' + Math.round((x[1] - 1) * 100) + '%').join(), shares: Object.values(r.shares).map(v => +v.toPrecision(2)), opens, levels: r.levels.join(' ') });
+    window.CAMPAIGN = log; await pause(); if (!done(e)) break; if (goal !== undefined) e.franchise();
+  }
+  window.CAMPAIGN_DONE = true;
+}
+setTimeout(async () => {
+  const c = /campaign=(\w+)/.exec(location.search); if (c) { try { await campaign(c[1]); } catch (err) { window.CAMPAIGN_DONE = err.stack; } return; }
+  try {
+    unitChecks(); show(); await pause();
+    if (!/sim=0/.test(location.search)) await pacing();
+    const r = show(); window.RESULT = r; console.log('[tests] ' + r.line); r.failed.forEach(x => console.error('[tests] FAIL ' + x));
+  } catch (err) { document.getElementById('sum').textContent = 'Test run crashed: ' + err.stack; window.RESULT = { line: 'crashed', failed: [err.stack] }; console.error(err); }
+}, 30);
+</script></body></html>

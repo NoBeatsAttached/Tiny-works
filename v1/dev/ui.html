@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Interface harness</title>
+<link rel="stylesheet" href="../css/style.css">
+<style>
+  #dev { position: fixed; left: 6px; top: 6px; z-index: 9; font: 12px/1.4 system-ui; background: #fffd; border-radius: 8px; padding: 2px 8px; max-width: 320px; }
+  #dev button { background: #eee; border-radius: 6px; padding: 4px 8px; margin: 2px; }
+</style>
+</head>
+<body>
+<div id="app"><div id="stage"><canvas id="world"></canvas></div><div id="ui"></div></div>
+<details id="dev"><summary>Harness</summary><div id="states"></div><button id="measure">Measure audio</button><pre id="out"></pre></details>
+<script src="../js/data.js"></script>
+<script src="../js/engine.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/ui.js"></script>
+<script>
+// A small stand-in for the real engine: enough behaviour to exercise every part of the interface.
+function fakeEngine() {
+  const D = TW.DATA, subs = {}, def = id => D.stations.find(d => d.id === id);
+  const emit = (e, p) => (subs[e] || []).forEach(f => f(p || {}));
+  const blank = () => ({
+    coins: 0, runEarned: 0, totalEarned: 0, stars: 0, incomePerSec: 0,
+    stations: Object.fromEntries(D.stations.map((d, i) => [d.id, { level: i ? 0 : 1, auto: false, selling: true, stock: 0, progress: 0, running: false, starved: false, outPerCycle: d.baseOut, cycleTime: d.cycle }])),
+    boost: { active: false, timeLeft: 0, cooldownLeft: 0 }, order: null, settings: { sound: true, music: true, reducedMotion: false }
+  });
+  const E = { state: blank(), freeze: false };
+  const doubled = l => Math.pow(2, D.milestones.filter(m => m <= l).length);
+  const earn = v => { E.state.coins += v; E.state.runEarned += v; E.state.totalEarned += v; };
+  const size = () => D.stations.forEach(d => { const x = E.state.stations[d.id]; x.outPerCycle = d.baseOut * Math.max(1, x.level) * doubled(x.level) * (E.state.boost.active ? D.boost.mult : 1); x.cycleTime = d.cycle; });
+  E.size = size; E.blank = blank; E.emit = emit;
+  E.on = (e, f) => { (subs[e] = subs[e] || []).push(f); return () => { subs[e] = subs[e].filter(x => x !== f); }; };
+  E.tick = dt => {
+    const s = E.state; let got = 0; size();
+    if (E.freeze) return;
+    D.stations.forEach((d, i) => {
+      const x = s.stations[d.id]; if (!x.level) return;
+      if (x.auto) x.running = true;
+      if (x.running) { x.progress += dt / x.cycleTime; if (x.progress >= 1) { x.progress = 0; x.running = false; x.stock += x.outPerCycle; emit('produce', { id: d.id, amount: x.outPerCycle }); } }
+      const keep = s.order && s.order.goodId === d.id ? s.order.amount : 0, sold = x.selling ? Math.max(0, Math.min(x.stock - keep, x.outPerCycle * dt)) : 0;
+      if (sold > 0) { x.stock -= sold; got += sold * d.price * (1 + s.stars * 0.1); emit('sell', { id: d.id, amount: sold, coins: sold * d.price }); }
+    });
+    earn(got); s.incomePerSec += (got / Math.max(dt, 1e-3) - s.incomePerSec) * Math.min(1, dt);
+    const b = s.boost;
+    if (b.active && (b.timeLeft -= dt) <= 0) { b.active = false; b.cooldownLeft = D.boost.cooldown; emit('boostEnd'); } else if (b.cooldownLeft > 0) b.cooldownLeft = Math.max(0, b.cooldownLeft - dt);
+    if (s.order && (s.order.timeLeft -= dt) <= 0) { s.order = null; emit('orderExpired'); }
+  };
+  E.tapStation = id => { const x = E.state.stations[id]; if (!x.level || x.running) return false; x.running = true; emit('tap', { id }); return true; };
+  E.buyCost = (id, n) => { const d = def(id), l = E.state.stations[id].level - (id === 'wood' ? 1 : 0); return Math.ceil(d.baseCost * Math.pow(d.growth, l) * (Math.pow(d.growth, n) - 1) / (d.growth - 1)); };
+  E.maxAffordable = id => { let n = 0; while (n < 5000 && E.buyCost(id, n + 1) <= E.state.coins) n++; return n; };
+  E.buyLevels = (id, n) => {
+    const c = E.buyCost(id, n), x = E.state.stations[id]; if (!(E.state.coins >= c)) return false;
+    const was = x.level; E.state.coins -= c; x.level += n; size();
+    emit('buy', { id, level: x.level }); if (!was) emit('unlock', { id });
+    D.milestones.forEach(m => { if (was < m && x.level >= m) emit('milestone', { id, level: m }); }); return true;
+  };
+  E.hireHelper = id => { const x = E.state.stations[id], c = def(id).helper.cost; if (x.auto || !x.level || E.state.coins < c) return false; E.state.coins -= c; x.auto = true; emit('hire', { id }); return true; };
+  E.toggleSelling = id => { const x = E.state.stations[id]; x.selling = !x.selling; return true; };
+  E.activateBoost = () => { const b = E.state.boost; if (b.active || b.cooldownLeft > 0) return false; b.active = true; b.timeLeft = D.boost.duration; emit('boostStart'); return true; };
+  E.fulfillOrder = () => { const o = E.state.order; if (!o || E.state.stations[o.goodId].stock < o.amount) return false; E.state.stations[o.goodId].stock -= o.amount; earn(o.reward); E.state.order = null; emit('orderDone', { reward: o.reward }); return true; };
+  E.dismissOrder = () => { E.state.order = null; return true; };
+  E.nextMilestone = id => D.milestones.find(m => m > E.state.stations[id].level) || null;
+  E.pendingStars = () => Math.floor(Math.sqrt(E.state.runEarned / D.franchise.unlockEarned));
+  E.canFranchise = () => E.pendingStars() > 0;
+  E.franchise = () => { const n = E.pendingStars(); if (!n) return false; E.state = Object.assign(blank(), { stars: E.state.stars + n, settings: E.state.settings }); emit('franchise', { stars: n }); return true; };
+  E.setSetting = (k, v) => { E.state.settings[k] = v; return true; };
+  E.reset = () => { E.state = blank(); return true; };
+  E.applyOffline = s => ({ seconds: s, coins: s }); E.save = () => {}; E.load = () => null;
+  return E;
+}
+
+function stubWorld(canvas, engine) {
+  const g = canvas.getContext('2d'), taps = [], D = TW.DATA.stations;
+  const spot = i => { const r = canvas.getBoundingClientRect(); return { x: r.left + r.width * (0.2 + 0.2 * i), y: r.top + r.height * 0.5 }; };
+  canvas.addEventListener('pointerdown', e => D.forEach((d, i) => { const p = spot(i); if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < 34) taps.forEach(f => f(d.id)); }));
+  return {
+    onStationTap: f => taps.push(f), stationAnchor: id => spot(D.findIndex(d => d.id === id)),
+    render() {
+      const w = canvas.clientWidth, h = canvas.clientHeight; if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      g.fillStyle = '#DDEFD9'; g.fillRect(0, 0, w, h);
+      D.forEach((d, i) => { g.globalAlpha = engine.state.stations[d.id].level ? 1 : 0.3; g.fillStyle = d.color; g.beginPath(); g.arc(w * (0.2 + 0.2 * i), h / 2, 30, 0, 7); g.fill(); }); g.globalAlpha = 1;
+    }
+  };
+}
+
+// ?real swaps in the actual engine (nothing is saved); ?freeze stops the fake one's clock.
+const params = new URLSearchParams(location.search);
+const engine = params.has('real') ? Object.assign(TW.createEngine({ storage: null }), { size() {}, emit() {} }) : fakeEngine(), audio = TW.createAudio(engine), world = stubWorld(document.getElementById('world'), engine);
+const ui = TW.createUI(document.getElementById('ui'), engine, { world, audio });
+const put = (id, level, auto, stock, more) => Object.assign(engine.state.stations[id], { level, auto, stock: stock || 0 }, more);
+const earned = (coins, total) => Object.assign(engine.state, { coins, runEarned: total || coins, totalEarned: total || coins });
+const SCENES = {
+  'new game': () => {},
+  'first level': () => earned(10),
+  'early': () => { earned(75, 160); put('wood', 5, false, 3); },
+  'mid game': () => { earned(2350, 48000); put('wood', 27, true, 124); put('plank', 13, true, 0, { starved: true }); put('toy', 3, false, 8); engine.state.incomePerSec = 96; },
+  'order active': () => { SCENES['mid game'](); put('plank', 13, true, 12); engine.state.order = { goodId: 'plank', amount: 40, reward: 620, timeLeft: 42, duration: 60 }; },
+  'order ready': () => { SCENES['order active'](); engine.state.stations.plank.stock = 44; },
+  'boost': () => { SCENES['mid game'](); engine.activateBoost(); },
+  'cooldown': () => { SCENES['mid game'](); engine.state.boost.cooldownLeft = 42; },
+  'franchise ready': () => { earned(845000, 4.2e6); put('wood', 80, true, 900); put('plank', 64, true, 310); put('toy', 41, true, 55); put('music', 12, true, 4); engine.state.stars = 3; engine.state.incomePerSec = 7400; },
+  'huge': () => {
+    earned(1.23e45, 9.99e45); engine.state.stars = 123456; engine.state.incomePerSec = 8.88e43;
+    TW.DATA.stations.forEach(d => put(d.id, 312, d.id !== 'music', 1.23e45)); engine.state.stations.music.starved = true;
+    engine.state.order = { goodId: 'music', amount: 1.23e45, reward: 4.56e45, timeLeft: 30, duration: 60 };
+  },
+  'offline': () => { SCENES['mid game'](); ui.showOffline({ seconds: 7980, coins: 12840 }); }
+};
+function go(name) {
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  engine.reset(); try { localStorage.removeItem('tinyworks.hints'); } catch (e) {}
+  SCENES[name](); engine.size(); engine.emit('buy', {});
+}
+Object.keys(SCENES).forEach(n => { const b = document.createElement('button'); b.textContent = n; b.onclick = () => go(n); document.getElementById('states').append(b); });
+if (SCENES[params.get('state')]) go(params.get('state'));
+engine.freeze = params.has('freeze');
+
+// Nobody can hear this from a script, so render each sound offline and measure it.
+async function measure() {
+  const rate = 44100, rows = [];
+  async function render(label, secs, fill) {
+    const ctx = new OfflineAudioContext(1, rate * secs, rate); let seed = 7;
+    const synth = TW.createSynth(ctx, () => (seed = (seed * 16807) % 2147483647) / 2147483647); fill(synth);
+    const a = (await ctx.startRendering()).getChannelData(0); let peak = 0, jump = 0, sum = 0;
+    for (let i = 1; i < a.length; i++) { peak = Math.max(peak, Math.abs(a[i])); jump = Math.max(jump, Math.abs(a[i] - 2 * a[i - 1] + (a[i - 2] || 0))); sum += a[i] * a[i]; }
+    rows.push({ label, peak: +peak.toFixed(3), rms: +Math.sqrt(sum / a.length).toFixed(4), kink: +jump.toFixed(4), tail: +Math.abs(a[a.length - 1]).toFixed(5) });
+  }
+  for (const e of new OfflineAudioContext(1, 1, rate) && TW.createSynth(new OfflineAudioContext(1, 1, rate)).effects) await render(e, 4, s => s.play(e, { id: 'toy' }, 0.1));
+  for (const l of [1, 2, 3, 4]) await render('music ' + l, 14, s => { for (let n = 0; n < 32; n++) s.step(n, 0.1 + n * s.STEP, l); });
+  await render('everything at once', 8, s => { for (let n = 0; n < 12; n++) s.step(n, 0.1 + n * s.STEP, 4); s.effects.forEach(e => s.play(e, { id: 'music' }, 0.5)); for (let i = 0; i < 40; i++) s.play('buy', { id: 'wood' }, 1 + i * 0.055); });
+  document.getElementById('out').textContent = rows.map(r => `${r.label}: peak ${r.peak} rms ${r.rms} kink ${r.kink}`).join('\n');
+  return rows;
+}
+document.getElementById('measure').onclick = measure;
+let last = performance.now();
+(function frame(now) { const dt = Math.min(0.25, Math.max(0, (now - last) / 1000)); last = now; engine.tick(dt); world.render(dt); ui.update(dt); requestAnimationFrame(frame); })(last);
+</script>
+</body>
+</html>

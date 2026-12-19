@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Interface and sound harness</title>
+<link rel="stylesheet" href="../css/style.css">
+<style>
+  #dev { position: fixed; left: 6px; bottom: 6px; z-index: 9; font: 12px/1.4 system-ui; background: #fffe; color: #222; border-radius: 8px; padding: 4px 8px; max-width: 360px; max-height: 80vh; overflow: auto; }
+  #dev button { background: #e8e4ee; border-radius: 6px; padding: 4px 8px; margin: 2px; } #dev button.on { background: #3B3346; color: #fff; }
+  #dev pre { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="app"><div id="stage"><canvas id="world"></canvas></div><div id="ui"></div></div>
+<details id="dev"><summary>Harness</summary>
+  <b>States</b><div id="states"></div>
+  <b>Music</b> (click anything once to allow sound)<div id="themes"></div><div id="layers"></div><div id="parts"></div>
+  <b>Effects</b><div id="fx"></div>
+  <button id="check">Check score and measure sound</button><pre id="out"></pre>
+</details>
+<script src="../js/data.js"></script>
+<script>
+// ?extra=1 adds a made-up district with no icons, words, colours or music, to try the fallbacks.
+for (let i = 1, n = +new URLSearchParams(location.search).get('extra') || 0; i <= n; i++) {
+  TW.DATA.districts.push({ id: 'extra' + i, name: 'Coral Carnival Bay', color: '#7A3BD0', cost: 1e17 * 100 ** i, stars: 100 * i, twist: null });
+  TW.DATA.stations.filter(s => s.district === 'space').forEach((s, k) => TW.DATA.stations.push({ ...s, id: `x${i}${k}`, district: 'extra' + i, name: 'Station ' + (k + 1), good: 'Things' }));
+}
+</script>
+<script src="../js/engine.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/ui.js"></script>
+<script src="music.js"></script>
+<script>
+// The real engine with a throwaway in-memory save, and a stub world. Nothing touches the player's save.
+// ?state=<name>&freeze
+const params = new URLSearchParams(location.search), mem = {}; // also stands in for localStorage, so backups can be tried
+const hints = mem; Storage.prototype.getItem = k => hints[k] || null; Storage.prototype.setItem = (k, v) => { hints[k] = v; }; Storage.prototype.removeItem = k => { delete hints[k]; };
+const engine = TW.createEngine({ storage: { getItem: k => mem[k] || null, setItem: (k, v) => { mem[k] = v; }, removeItem: k => { delete mem[k]; } } });
+
+function stubWorld(canvas) {
+  const g = canvas.getContext('2d'), taps = [], starTaps = [], all = TW.DATA.stations; let shown = 'toytown';
+  const here = () => all.filter(d => d.district === shown);
+  canvas.addEventListener('pointerdown', e => { const r = canvas.getBoundingClientRect(); here().forEach((d, i) => { if (Math.hypot(e.clientX - r.left - r.width * (0.2 + 0.2 * i), e.clientY - r.top - r.height / 2) < 34) taps.forEach(f => f(d.id)); }); });
+  return {
+    onStationTap: f => taps.push(f), onStarTap: f => starTaps.push(f), stationAnchor: () => ({ x: 0, y: 0 }), setDistrict: id => { shown = id; }, district: () => shown, catchAll: id => starTaps.forEach(f => f(id)),
+    render() {
+      const w = canvas.clientWidth, h = canvas.clientHeight; if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      g.fillStyle = { toytown: '#DDEFD9', harbor: '#CFE9F2', jungle: '#BFE3AE', canyon: '#E9A27C', carnival: '#5B4A8A', space: '#8FB4F5' }[shown] || '#CCCCDD'; g.fillRect(0, 0, w, h);
+      here().forEach((d, i) => { g.globalAlpha = engine.state.stations[d.id].level ? 1 : 0.3; g.fillStyle = d.color; g.beginPath(); g.arc(w * (0.2 + 0.2 * i), h / 2, 30, 0, 7); g.fill(); }); g.globalAlpha = 1;
+    }
+  };
+}
+const audio = TW.createAudio(engine), world = stubWorld(document.getElementById('world')), ui = TW.createUI(document.getElementById('ui'), engine, { world, audio });
+
+// scene: coins, run earned, levels, helpers, districts open, stars, shown district, then anything else
+function set(coins, earned, levels, helpers, open, stars, show, more) {
+  document.querySelectorAll('dialog[open]').forEach(d => d.close()); engine.reset();
+  const s = engine.state; Object.assign(s, { coins, runEarned: earned, totalEarned: earned, stars });
+  TW.DATA.districts.forEach((d, i) => { s.districts[d.id].open = i < open; });
+  TW.DATA.stations.forEach((d, i) => Object.assign(s.stations[d.id], { level: levels[i] || 0, auto: i < helpers, stock: levels[i] && earned > 100 ? 40 * (i + 1) : 0 }));
+  if (more) more(s); engine.save(); engine.load(); if (more) more(s);
+  if (earned > 1000) hints['tinyworks.hints'] = 'off'; else delete hints['tinyworks.hints'];
+  ui.showDistrict(show); ui.update(1);
+}
+const TOWN = [80, 45, 36, 30], HARBOR = [40, 22, 12, 6], JUNGLE = [38, 30, 20, 12], FIRST = [100, 70, 55, 50, 70, 55, 45, 38, ...JUNGLE], LATE = [28, 18, 10, 4];
+const order = (goodId, amount, reward) => s => { s.order = { goodId, amount, reward, timeLeft: 42, duration: 60 }; };
+const SCENES = {
+  'new game': () => set(0, 0, [1], 0, 1, 0, 'toytown'),
+  'streak': () => set(30, 40, [1], 0, 1, 0, 'toytown', s => { s.tap.streak = 2.4; s.tap.power = 2.4; }),
+  'early': () => set(420, 900, [12], 0, 1, 0, 'toytown', s => { s.tap.gloves = 2; }),
+  'mid': () => set(52000, 4e5, [48, 14, 3], 2, 1, 0, 'toytown', s => { s.tap.gloves = 4; s.incomePerSec = 960; }),
+  'order': () => set(52000, 4e5, [48, 14, 3], 2, 1, 0, 'toytown', order('plank', 400, 6200)),
+  'boost': () => { SCENES.mid(); engine.activateBoost(); },
+  'harbor locked': () => set(840000, 2e7, [72, 30, 22, 12], 4, 1, 0, 'harbor', s => { s.incomePerSec = 9000; }),
+  'harbor ready': () => set(3e6, 2e7, [72, 30, 22, 12], 4, 1, 0, 'harbor'),
+  'harbor': () => set(9e6, 9e7, TOWN.concat(HARBOR), 7, 2, 1, 'harbor', s => { s.ferry.docked = false; s.ferry.timeLeft = 42; }),
+  'harbor docked': () => set(9e6, 9e7, TOWN.concat(HARBOR), 7, 2, 1, 'harbor', s => { s.ferry.docked = true; s.ferry.timeLeft = 14; s.stations.cake.selling = false; order('pastry', 900, 6.1e6)(s); }),
+  'docked, elsewhere': () => set(9e6, 9e7, TOWN.concat(HARBOR), 7, 2, 1, 'toytown', s => { s.ferry.docked = true; s.ferry.timeLeft = 14; }),
+  'jungle locked': () => set(9e7, 9e7, TOWN.concat(HARBOR), 8, 2, 0, 'jungle'),
+  'jungle': () => set(4e9, 4e10, [100, 70, 55, 50, 70, 55, 45, 38].concat(JUNGLE), 11, 3, 6, 'jungle'),
+  'jungle rush': () => set(4e9, 4e10, [100, 70, 55, 50, 70, 55, 45, 38].concat(JUNGLE), 11, 3, 6, 'jungle', s => { s.starfall.glow = 4; s.starfall.timeLeft = 15; order('bonbon', 1200, 9.9e8)(s); }),
+  'huge': () => set(1.23e45, 9.99e45, Array(99).fill(312), 11, 99, 123456, 'jungle', s => { s.incomePerSec = 8.88e43; TW.DATA.stations.forEach(d => { s.stations[d.id].stock = 1.23e45; }); s.tap.gloves = 20; s.ferry.docked = true; s.stations.box.starved = true; order('box', 1.23e45, 4.56e45)(s); }),
+  'canyon locked': () => set(9e9, 9e10, FIRST, 12, 3, 1, 'canyon'),
+  'canyon ready': () => set(TW.DATA.districts[3].cost * 1.5, 9e11, FIRST, 12, 3, TW.DATA.districts[3].stars, 'jungle'),
+  'canyon': () => set(4e12, 4e13, FIRST.concat(LATE), 15, 4, 40, 'canyon', order('gear', 1200, 9.9e11)),
+  'canyon new': () => set(4e11, 4e13, FIRST.concat([1]), 12, 4, 40, 'canyon'),
+  'carnival locked': () => set(4e12, 4e13, FIRST.concat(LATE), 16, 4, 4, 'carnival'),
+  'carnival': () => set(8.8e15, 4e16, FIRST.concat(LATE, LATE), 19, 5, 300, 'carnival', order('jack', 1200, 9.99e14)),
+  'space locked': () => set(8.8e14, 4e16, FIRST.concat(LATE, LATE), 20, 5, 12, 'space'),
+  'space': () => set(8.88e18, 4e19, FIRST.concat(LATE, LATE, LATE), 23, 6, 6000, 'space', s => { s.ferry.docked = true; s.ferry.timeLeft = 14; s.incomePerSec = 7.77e17; order('fleet', 12000, 9.99e18)(s); }),
+  'offline': () => { SCENES.mid(); ui.showOffline({ seconds: 7980, coins: 12840 }); },
+  'settings': () => { SCENES.mid(); document.querySelector('.settings-btn').click(); }
+};
+const button = (box, label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = () => { fn(b); }; document.getElementById(box).append(b); return b; };
+Object.keys(SCENES).forEach(n => button('states', n, SCENES[n]));
+TW.DATA.districts.forEach(d => button('themes', d.name, () => ui.showDistrict(d.id)));
+let soloPart = null, soloLayers = 0;
+const pick = (box, b) => document.querySelectorAll(`#${box} button`).forEach(x => x.classList.toggle('on', x === b));
+[0, 1, 2, 3, 4].forEach(n => button('layers', n ? `Layers 1-${n}` : 'As in game', b => { soloLayers = n; pick('layers', b); audio.solo(soloPart, n); }));
+[null, 'lead', 'counter', 'comp', 'bass', 'pad', 'drums'].forEach(p => button('parts', p || 'All parts', b => { soloPart = p && [p]; pick('parts', b); audio.solo(soloPart, soloLayers); }));
+TW.createRack(new OfflineAudioContext(2, 1, 44100)).effects.forEach(e => button('fx', e, () => {
+  // Effects are normally played by engine events; send one through a spare rack in the current key.
+  window.spare = window.spare || TW.createRack(new AudioContext()); spare.harmony(world.district(), null); spare.play(e, { streak: 1 + Math.random() * 2, glow: 4 });
+}));
+document.getElementById('check').onclick = async () => { for (const d of TW.DATA.districts) document.getElementById('out').textContent += JSON.stringify(await checkMusic(d.id), null, 1) + '\n'; document.getElementById('out').textContent += JSON.stringify(await checkEffects(), null, 1); };
+
+// Finds clipped text, anything off screen and small buttons, in every state.
+window.audit=async()=>{const out=[];for(const n of Object.keys(SCENES)){SCENES[n]();ui.update(1);document.querySelectorAll('#ui *').forEach(e=>{const r=e.getBoundingClientRect();if(!r.width||e.closest('svg')||e.closest('.sr')||e.closest('.fill')||e.closest('.vol'))return;const st=getComputedStyle(e);if(e.scrollWidth>e.clientWidth+1&&e.clientWidth&&st.display!=='inline'&&!e.matches('.dialog,.bar,.tab-i,.tabs button'))out.push(n+' overflow '+(e.className||e.tagName)+' '+e.scrollWidth+'>'+e.clientWidth);if(r.right>innerWidth+1||r.left<-1)out.push(n+' offscreen '+(e.className||e.tagName));if(e.tagName==='BUTTON'&&(e.offsetHeight<44||e.offsetWidth<44))out.push(n+' small '+e.className+' '+e.offsetWidth+'x'+e.offsetHeight)})} document.querySelectorAll('dialog[open]').forEach(d=>d.close());return {w:innerWidth,doc:document.documentElement.scrollWidth,issues:[...new Set(out)].slice(0,30)}} 
+if (SCENES[params.get('state')]) SCENES[params.get('state')]();
+let last = performance.now();
+(function frame(now) { const dt = Math.min(0.25, Math.max(0, (now - last) / 1000)); last = now; if (!params.has('freeze')) engine.tick(dt); world.render(dt); ui.update(dt); requestAnimationFrame(frame); })(last);
+</script>
+</body>
+</html>

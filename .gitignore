@@ -1,0 +1,9 @@
+# Personal saves and local tool settings
+saves/
+.claude/
+# Working copy and old backups (v1 stays: dev/tests.html compares against it)
+next/
+v2/
+v3/
+v4/
+__pycache__/
